@@ -11,7 +11,7 @@ const itemSchema = z.object({
   response: z.union([z.literal(0), z.literal(1)]),
   timestamp: z.string().nullable().optional(),
 });
-const bankSchema = z.object({
+export const bankSchema = z.object({
   id: z.string(),
   info: z.object({
     content: z.string(),
@@ -20,7 +20,7 @@ const bankSchema = z.object({
     concepts: z.array(z.string()),
   }),
 });
-const sequenceSchema = z.object({
+export const sequenceSchema = z.object({
   uid: z.union([z.string(), z.number()]).transform(String),
   sequence: z.array(itemSchema).min(2),
 });
@@ -35,18 +35,28 @@ const goldSchema = z.object({
 type Info = z.infer<typeof bankSchema>['info'];
 type Item = z.infer<typeof itemSchema>;
 
-async function* jsonl(path: string) {
+export async function* jsonl(path: string, onInvalidLine?: () => void) {
   const stream = createReadStream(path, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    for await (const line of lines)
-      if (line.trim()) yield JSON.parse(line.replace(/^\uFEFF/, '')) as unknown;
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      let row: unknown;
+      try {
+        row = JSON.parse(line.replace(/^\uFEFF/, ''));
+      } catch (error) {
+        if (!onInvalidLine) throw error;
+        onInvalidLine();
+        continue;
+      }
+      yield row;
+    }
   } finally {
     lines.close();
     stream.destroy();
   }
 }
-async function fileHash(path: string) {
+export async function fileHash(path: string) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest('hex');
@@ -82,7 +92,7 @@ export function renderCurrentTaskContext(info: Info, item: Pick<Item, 'question'
   return lines.join('\n');
 }
 
-/** Keep the exact official bytes exclusively for joining Gold, never for answer input. */
+/** Exact official bytes for joining Gold. The legacy importer exposes a narrower task view. */
 export function renderQuestion(info: Info, item: Item) {
   const lines = [renderCurrentTaskContext(info, item)];
   if (item.timestamp) lines.push(`时间: ${item.timestamp}`);
