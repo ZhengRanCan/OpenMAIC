@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { digest } from '@/lib/learner-memory/contracts';
 import {
@@ -18,6 +19,17 @@ export const labels = [
   'Transfer Deficit',
 ] as const;
 export const diagnosisLabel = z.enum(labels);
+export const sampleSplit = z.enum(['all', 'dev-3', 'holdout']);
+export type SampleSplit = z.infer<typeof sampleSplit>;
+
+// SHA256 of the exact Gold join keys from the F113 sample whose file hash is
+// recorded in its verification. Match Gold before associating history so an
+// unjoinable development case remains excluded from the holdout denominator.
+const developmentKeys = new Set([
+  'd0b66cf5ba7d5b14f47a9986188ca156c21abd3720970c2194a1337e816d2cff',
+  'fa04379e128cbcb2f76a2ff666a0d2b17129a376d72cd499578c2399e09755db',
+  '281ce6f5b7a966e8621fdf71a0e23ea167c9326b9a4388f44362f15b6fc319ac',
+]);
 export const categories = { Q1: 'IE', Q2: 'MR', Q3: 'HC' } as const;
 export const queryIds = ['Q1', 'Q2', 'Q3'] as const;
 export const taskIds = [...queryIds, 'diagnosis'] as const;
@@ -30,10 +42,14 @@ const observation = z.strictObject({
   type: z.string(),
   options: z.array(z.tuple([z.string(), z.string()])),
   concepts: z.array(z.string()),
+  conceptPaths: z.array(nonblank).optional(),
   recordedTime: z.string().nullable(),
   response: z.union([z.literal(0), z.literal(1)]),
 });
-const historyEvent = observation.extend({ ordinal: z.number().int().positive() });
+const historyEvent = observation.extend({
+  ordinal: z.number().int().positive(),
+  studentText: nonblank.optional(),
+});
 export type HistoryEvent = z.infer<typeof historyEvent>;
 export type Observation = z.infer<typeof observation>;
 const publicCase = z.strictObject({
@@ -60,6 +76,7 @@ const dataset = z.strictObject({
     .array(
       z.strictObject({
         caseId: nonblank,
+        dev3: z.literal(true).optional(),
         issue: z
           .enum([
             'unmatched',
@@ -75,6 +92,15 @@ const dataset = z.strictObject({
   cases: z.array(publicCase),
 });
 export type Dataset = z.infer<typeof dataset>;
+
+export function manifestForSplit(data: Dataset, split: SampleSplit = 'all') {
+  if (split === 'all') return data.manifest;
+  const development = data.manifest.filter((row) => row.dev3);
+  if (development.length !== 3) throw new Error('DEVELOPMENT_MANIFEST_INCOMPLETE');
+  const rows = split === 'dev-3' ? development : data.manifest.filter((row) => !row.dev3);
+  if (!rows.length) throw new Error('SAMPLE_SPLIT_EMPTY');
+  return rows;
+}
 const referenceSet = z.strictObject({
   datasetDigest: sha,
   sourceHash: sha,
@@ -110,7 +136,11 @@ export function parseDataset(value: unknown): Dataset {
       (row) =>
         manifest.get(row.caseId) !== null ||
         row.history.length !== data.historySize ||
-        row.history.some((event, i) => event.ordinal !== i + 1),
+        row.history.some(
+          (event, i) =>
+            event.ordinal !== i + 1 ||
+            (data.source !== 'synthetic' && event.studentText !== undefined),
+        ),
     )
   )
     throw new Error('DATASET_MANIFEST_MISMATCH');
@@ -124,9 +154,32 @@ const goldRow = z.object({
   diagnosis: diagnosisLabel,
   reason: z.string().optional(),
 });
-const keyRow = z.object({ _key: nonblank });
+const keyRow = z.object({ _key: nonblank, dev3: z.unknown().optional() });
+const syntheticSequenceSchema = sequenceSchema.extend({
+  sequence: z
+    .array(
+      sequenceSchema.shape.sequence.element.extend({
+        studentText: nonblank.optional(),
+      }),
+    )
+    .min(2),
+});
 type Info = z.infer<typeof bankSchema>['info'];
 type Item = z.infer<typeof sequenceSchema>['sequence'][number];
+
+export function conceptPaths(values: string[]) {
+  return [
+    ...new Set(
+      values.flatMap((value) => {
+        const path = value.split('----');
+        const segments = (path.length > 1 ? path.slice(1) : path)
+          .map((segment) => segment.trim())
+          .filter(Boolean);
+        return segments.length ? [segments.join(' > ')] : [];
+      }),
+    ),
+  ];
+}
 
 function project(info: Info, item: Item): Observation {
   return {
@@ -135,6 +188,7 @@ function project(info: Info, item: Item): Observation {
     type: info.type,
     options: Object.entries(info.options),
     concepts: conceptSegments(info.concepts),
+    conceptPaths: conceptPaths(info.concepts),
     recordedTime: item.timestamp ?? null,
     response: item.response,
   };
@@ -166,7 +220,11 @@ export async function prepareDataset(
   const refs: z.infer<typeof referenceSet>['references'] = [];
   // Gold anchors the expected denominator, including missing and ambiguous associations.
   for await (const raw of jsonl(paths.gold)) {
-    const { _key: key } = keyRow.parse(raw);
+    const { _key: key, dev3: syntheticDevelopmentCase } = keyRow.parse(raw);
+    const dev3 =
+      source === 'synthetic'
+        ? syntheticDevelopmentCase === true
+        : developmentKeys.has(createHash('sha256').update(key).digest('hex'));
     if (matches.has(key)) throw new Error('GOLD_KEY_DUPLICATE');
     const caseId = `case-${String(matches.size + 1).padStart(4, '0')}`;
     const reference = goldRow.safeParse(raw);
@@ -174,7 +232,11 @@ export async function prepareDataset(
       reference.success &&
       reference.data.memory.every((row, i) => !row.id || row.id === queryIds[i]);
     matches.set(key, {
-      manifest: { caseId, issue: valid ? 'unmatched' : 'invalid-gold' },
+      manifest: {
+        caseId,
+        ...(dev3 ? { dev3: true } : {}),
+        issue: valid ? 'unmatched' : 'invalid-gold',
+      },
       matches: 0,
     });
     if (!valid) continue;
@@ -190,7 +252,7 @@ export async function prepareDataset(
   const byId = new Map(refs.map((ref) => [ref.caseId, ref]));
   const issues = { invalidSequences: 0, missingCurrentQuestions: 0 };
   for await (const raw of jsonl(paths.sequences, () => issues.invalidSequences++)) {
-    const row = sequenceSchema.safeParse(raw);
+    const row = (source === 'synthetic' ? syntheticSequenceSchema : sequenceSchema).safeParse(raw);
     if (!row.success) {
       issues.invalidSequences++;
       continue;
@@ -218,7 +280,13 @@ export async function prepareDataset(
     for (const [i, item] of sequence.slice(0, -1).entries()) {
       const question = bank.get(item.question);
       if (!question) break;
-      history.push({ ...project(question, item), ordinal: i + 1 });
+      history.push({
+        ...project(question, item),
+        ordinal: i + 1,
+        ...('studentText' in item && typeof item.studentText === 'string'
+          ? { studentText: item.studentText }
+          : {}),
+      });
     }
     if (history.length !== historySize) {
       match.manifest.issue = 'missing-history-question';
@@ -246,6 +314,11 @@ export async function prepareDataset(
     manifest: [...matches.values()].map((match) => match.manifest),
     cases: [...matches.values()].flatMap((match) => (match.input ? [match.input] : [])),
   });
+  if (
+    source === 'longtutor-human-gold1000' &&
+    publicData.manifest.filter(({ dev3 }) => dev3).length !== developmentKeys.size
+  )
+    throw new Error('DEVELOPMENT_MANIFEST_INCOMPLETE');
   const evaluation = referenceSet.parse({
     datasetDigest: digest(publicData),
     sourceHash: hashes.gold,

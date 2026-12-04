@@ -4,6 +4,7 @@ import { goldKey, renderQuestion } from '../longtutor';
 import { output } from '../io';
 import { referenceCommit } from './data';
 import { createMemoryBuilder } from './memory';
+import { experimentGroups } from './pipeline';
 import type { Adapters, Builder, RunConfig, Transport } from './pipeline';
 import type { EvaluationOptions } from './scoring';
 
@@ -157,4 +158,72 @@ export function writeFixtures(directory: string) {
     ],
   };
   output(join(directory, 'config.json'), config);
+}
+
+export function writeMatrixFixtures(directory: string) {
+  const info = {
+    content: '合成题面（历史）',
+    type: '单选',
+    options: { A: '历史选项甲', B: '历史选项乙' },
+    concepts: ['root----数与代数----方程----配方法', 'root----数与代数----运算----因式分解'],
+  };
+  const currentInfo = { ...info, content: 'CURRENT_ONLY_MARKER' };
+  const current = { question: 'current', response: 0, timestamp: '2026-02-01 12:00:00' } as const;
+  const uids = ['matrix-dev-a', 'matrix-dev-b', 'matrix-dev-c', 'matrix-holdout'];
+  const sequences = uids.map((uid, index) => ({
+    uid,
+    sequence: [
+      ...Array.from({ length: 18 }, (_, step) => ({
+        question: step === 17 ? 'history-new' : 'history',
+        response: step % 7 === 0 ? 0 : 1,
+        timestamp: `2026-01-${String(step + 1).padStart(2, '0')} 12:00:00`,
+        ...(index === 3 && step === 16 ? { studentText: '以后请先给一个简短的例子。' } : {}),
+      })),
+      current,
+    ],
+    hidden: 'HIDDEN_STATISTIC',
+  }));
+  const files = {
+    sequences,
+    questions: [
+      { id: 'history', info },
+      { id: 'history-new', info: { ...info, concepts: ['root----几何----图形----面积'] } },
+      { id: 'current', info: currentInfo },
+    ].map((question) => ({
+      ...question,
+      info: { ...question.info, answer: 'HIDDEN_KEY', solution: 'HIDDEN_SOLUTION' },
+    })),
+    gold: uids.map((uid, index) => ({
+      _key: goldKey(uid, renderQuestion(currentInfo, current)),
+      dev3: index < 3,
+      memory: [
+        { id: 'Q1', query: '示例 IE？查找 history 的第一次练习。', answer: '示例 事实' },
+        { id: 'Q2', query: '示例 MR？方程与运算的相关记录。', answer: '2 次' },
+        { id: 'Q3', query: '示例 HC？是否存在其他未记录题？', answer: '记录未提供' },
+      ],
+      diagnosis: 'Procedural Error',
+      reason: 'HIDDEN_REASON',
+    })),
+  };
+  for (const [name, rows] of Object.entries(files))
+    writeFileSync(
+      join(directory, `${name}.jsonl`),
+      rows.map((row) => JSON.stringify(row)).join('\n') + '\n',
+      { flag: 'wx' },
+    );
+  output(join(directory, 'config.json'), {
+    runId: 'f118-synthetic-matrix',
+    repetition: 0,
+    rawHistory: false,
+    methods: [],
+    currentDuringEvidence: false,
+    adapterVersion: 'synthetic-v1',
+    answerer: 'fixed-receipt-no-model',
+    maxCalls: 3000,
+    maxInputBytes: 400_000,
+    timeoutMs: 5000,
+    groups: [...experimentGroups],
+    split: 'all',
+    embedding: { model: 'BAAI/bge-m3', revision: 'synthetic-vector-v1', dimensions: 16 },
+  } satisfies RunConfig);
 }
